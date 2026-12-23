@@ -1,5 +1,7 @@
 name: Build APK
 on: [push, workflow_dispatch]
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -44,6 +46,7 @@ jobs:
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.RECORD_AUDIO"/>
               <application android:label="@string/app_name" android:icon="@mipmap/ic_launcher"
                   android:roundIcon="@mipmap/ic_launcher" android:theme="@style/AppTheme" android:allowBackup="true">
                   <activity android:name=".MainActivity" android:exported="true"
@@ -88,17 +91,27 @@ jobs:
           cat > app/src/main/java/com/shix/app/MainActivity.kt <<'EOF'
           package com.shix.app
 
+          import android.Manifest
           import android.annotation.SuppressLint
           import android.app.Activity
+          import android.content.Intent
+          import android.content.pm.PackageManager
           import android.os.Bundle
+          import android.speech.RecognitionListener
+          import android.speech.RecognizerIntent
+          import android.speech.SpeechRecognizer
+          import android.webkit.JavascriptInterface
           import android.webkit.WebResourceRequest
           import android.webkit.WebResourceResponse
           import android.webkit.WebView
           import android.webkit.WebViewClient
           import androidx.webkit.WebViewAssetLoader
+          import org.json.JSONObject
 
           class MainActivity : Activity() {
               private lateinit var web: WebView
+              private var speechRecognizer: SpeechRecognizer? = null
+              private val recordAudioRequestCode = 1001
 
               @SuppressLint("SetJavaScriptEnabled")
               override fun onCreate(savedInstanceState: Bundle?) {
@@ -108,6 +121,7 @@ jobs:
                   web = WebView(this)
                   web.settings.javaScriptEnabled = true
                   web.settings.domStorageEnabled = true
+                  web.addJavascriptInterface(VoiceBridge(), "AndroidVoice")
                   web.webViewClient = object : WebViewClient() {
                       override fun shouldInterceptRequest(v: WebView, r: WebResourceRequest): WebResourceResponse? =
                           loader.shouldInterceptRequest(r.url)
@@ -120,6 +134,58 @@ jobs:
               override fun onSaveInstanceState(o: Bundle) { super.onSaveInstanceState(o); web.saveState(o) }
               @Deprecated("Deprecated in Java")
               override fun onBackPressed() { if (web.canGoBack()) web.goBack() else super.onBackPressed() }
+
+              override fun onDestroy() { speechRecognizer?.destroy(); super.onDestroy() }
+
+              private inner class VoiceBridge {
+                  @JavascriptInterface
+                  fun startListening() {
+                      runOnUiThread {
+                          if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                              requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), recordAudioRequestCode)
+                          } else {
+                              beginListening()
+                          }
+                      }
+                  }
+              }
+
+              override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+                  super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+                  if (requestCode == recordAudioRequestCode) {
+                      if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) beginListening()
+                      else web.evaluateJavascript("window.onVoiceError && onVoiceError('permission')", null)
+                  }
+              }
+
+              private fun beginListening() {
+                  if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+                      web.evaluateJavascript("window.onVoiceError && onVoiceError('unavailable')", null)
+                      return
+                  }
+                  speechRecognizer?.destroy()
+                  speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
+                      setRecognitionListener(object : RecognitionListener {
+                          override fun onReadyForSpeech(params: Bundle?) { web.evaluateJavascript("window.onVoiceStart && onVoiceStart()", null) }
+                          override fun onResults(results: Bundle?) {
+                              val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
+                              web.evaluateJavascript("window.onVoiceResult && onVoiceResult(${JSONObject.quote(text)})", null)
+                          }
+                          override fun onError(error: Int) { web.evaluateJavascript("window.onVoiceError && onVoiceError('code' + $error)", null) }
+                          override fun onBeginningOfSpeech() {}
+                          override fun onBufferReceived(buffer: ByteArray?) {}
+                          override fun onEndOfSpeech() {}
+                          override fun onEvent(eventType: Int, params: Bundle?) {}
+                          override fun onPartialResults(partialResults: Bundle?) {}
+                          override fun onRmsChanged(rmsdB: Float) {}
+                      })
+                      startListening(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                          putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                          putExtra(RecognizerIntent.EXTRA_LANGUAGE, "uk-UA")
+                          putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+                      })
+                  }
+              }
           }
           EOF
           mkdir -p app/src/main/assets
@@ -145,6 +211,9 @@ jobs:
           textarea,input{font:inherit;width:100%;border:1px solid var(--bd);border-radius:10px;padding:8px;background:var(--bg);color:var(--fg)}
           #in{flex:1;resize:none;max-height:120px}
           #send{background:var(--me);color:#fff}
+          #mic{background:var(--card);flex-shrink:0}
+          #mic.rec{background:#e5484d;color:#fff;animation:pulse 1s infinite}
+          @keyframes pulse{0%,100%{opacity:1}50%{opacity:.55}}
           .panel{position:fixed;top:0;bottom:0;left:0;right:0;background:var(--bg);z-index:5;padding:12px;overflow-y:auto;display:none}
           .panel.on{display:block}.panel label{display:block;margin:12px 0 4px;opacity:.7}
           .chat{display:flex;gap:8px;margin:6px 0}.chat button:first-child{flex:1;text-align:left}
@@ -163,7 +232,7 @@ jobs:
           <header><button class="menu" onclick="show('hist')">☰</button><b id="ttl">Новий чат</b>
           <button onclick="newChat()">＋</button><button onclick="show('set')">⚙</button></header>
           <div id="msgs"></div>
-          <div id="bar"><textarea id="in" rows="1" placeholder="Повідомлення…"></textarea><button id="send" onclick="send()">➤</button></div>
+          <div id="bar"><button id="mic" onclick="voice()" title="Голосовий ввід">🎤</button><textarea id="in" rows="1" placeholder="Повідомлення…"></textarea><button id="send" onclick="send()">➤</button></div>
 
           <div class="panel" id="hist"><button onclick="hide()">← Назад</button><h3>Історія чатів</h3><div id="list"></div></div>
           <div class="panel" id="set"><button onclick="saveSet()">← Зберегти й назад</button><h3>Налаштування</h3>
@@ -193,6 +262,12 @@ jobs:
            const x=document.createElement("button");x.textContent="🗑";
            x.onclick=()=>{S.chats=S.chats.filter(z=>z!==c);if(!S.chats.length)newChat();else if(cur===c)cur=S.chats[0];save();render();list()};
            r.append(o,x);l.appendChild(r)})}
+          function voice(){
+           if(!(window.AndroidVoice&&AndroidVoice.startListening)){alert("Голосовий ввід недоступний у цій збірці застосунку");return}
+           $("mic").classList.add("rec");AndroidVoice.startListening()}
+          function onVoiceStart(){}
+          function onVoiceResult(t){$("mic").classList.remove("rec");if(t){$("in").value=($("in").value?$("in").value+" ":"")+t;$("in").focus()}}
+          function onVoiceError(e){$("mic").classList.remove("rec");if(e==="permission")alert("Потрібен дозвіл на мікрофон. Дозволь його в налаштуваннях застосунку.")}
           async function send(){
            const t=$("in").value.trim();if(!t||busy)return;
            if(!S.key){show("set");return}
@@ -221,3 +296,13 @@ jobs:
         with:
           name: ShiX-apk
           path: proj/app/build/outputs/apk/debug/*.apk
+      - name: Rename APK
+        run: cp proj/app/build/outputs/apk/debug/app-debug.apk ShiX.apk
+      - name: Publish release with APK
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: ШІ-Х build ${{ github.run_number }}
+          files: ShiX.apk
+          body: Автоматична збірка. Завантаж ShiX.apk нижче і встанови на планшет.
